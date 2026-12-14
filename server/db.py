@@ -43,6 +43,18 @@ CREATE TABLE IF NOT EXISTS transactions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
+
+-- Things the user wants to buy.
+CREATE TABLE IF NOT EXISTS wishlist (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    url     TEXT,
+    name    TEXT NOT NULL,
+    price   REAL,
+    image   TEXT,
+    note    TEXT,
+    added   TEXT NOT NULL,                  -- YYYY-MM-DD
+    bought  TEXT                            -- YYYY-MM-DD once bought, else NULL
+);
 """
 
 

@@ -69,12 +69,12 @@ async function api(path, opts = {}) {
 // ---------- navigation ----------
 
 const state = { tab: "day", day: today(), period: "month", iperiod: "month" };
-const TITLES = { day: "Spending", days: "History", cats: "Categories", income: "Income", banks: "Banks" };
+const TITLES = { day: "Spending", days: "History", cats: "Categories", income: "Income", wish: "Wishlist", banks: "Banks" };
 
 document.querySelectorAll(".tabs button").forEach((b) =>
   b.addEventListener("click", () => go(b.dataset.tab))
 );
-$("#add").addEventListener("click", () => openAdd());
+$("#add").addEventListener("click", () => (state.tab === "wish" ? openWishForm() : openAdd()));
 
 function go(tab, extra = {}) {
   Object.assign(state, { tab }, extra);
@@ -82,11 +82,12 @@ function go(tab, extra = {}) {
     b.classList.toggle("active", b.dataset.tab === tab)
   );
   $("#title").textContent = TITLES[tab];
+  $("#add").setAttribute("aria-label", tab === "wish" ? "Add to wishlist" : "Add a cash expense");
   render();
 }
 
 async function render() {
-  const fn = { day: renderDay, days: renderDays, cats: renderCats, income: renderIncome, banks: renderBanks }[state.tab];
+  const fn = { day: renderDay, days: renderDays, cats: renderCats, income: renderIncome, wish: renderWish, banks: renderBanks }[state.tab];
   try {
     await fn();
   } catch (e) {
@@ -335,6 +336,146 @@ async function renderIncome() {
     })
   );
   bindTxRows(view, inc.other_in, render);
+}
+
+// ---------- Wishlist ----------
+
+const host = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; } };
+const daysSince = (s) => Math.round((parse(today()) - parse(s)) / 86400000);
+const listed = (s) => { const n = daysSince(s); return n === 0 ? "added today" : `${n} day${n === 1 ? "" : "s"} waiting`; };
+const ago = (n) => (n === 0 ? "today" : n === 1 ? "1 day" : `${n} days`);
+
+function wishThumb(w, cls = "thumb") {
+  return w.image
+    ? `<img class="${cls}" src="${esc(w.image)}" alt="" referrerpolicy="no-referrer" loading="lazy">`
+    : `<span class="${cls} none">${esc(w.name.trim()[0] || "?")}</span>`;
+}
+
+async function renderWish() {
+  const data = await api("/api/wishlist");
+  const want = data.items.filter((w) => !w.bought);
+  const got = data.items.filter((w) => w.bought);
+  const left = data.left_over;
+  const unpriced = want.filter((w) => w.price == null).length;
+
+  const row = (w) => `<li><button class="row" data-wish="${w.id}">
+      ${wishThumb(w)}
+      <span class="main"><div class="name">${esc(w.name)}</div>
+      <div class="sub">${esc([host(w.url), w.bought ? `bought ${shortDate(w.bought)}` : listed(w.added)]
+        .filter(Boolean).join(" · "))}</div></span>
+      <span class="amt ${w.bought ? "off" : ""}">${w.price != null ? money(w.price) : "–"}</span></button></li>`;
+
+  view.innerHTML = `
+    <div class="card">
+      <div class="muted small">${want.length} thing${want.length === 1 ? "" : "s"} you want${unpriced ? ` · ${unpriced} without a price` : ""}</div>
+      <div class="big">${money(data.total)}</div>
+      <div class="muted small">This month so far:
+        ${left >= 0 ? `<b class="in">${money(left)} left over</b>` : `<b class="over">${money(-left)} more spent than earned</b>`}</div>
+    </div>
+    <div class="card">${want.length ? `<ul class="list">${want.map(row).join("")}</ul>`
+      : `<div class="empty">Nothing here yet.<br>Tap + and paste a link to something you want.</div>`}</div>
+    ${got.length ? `<div class="section-title">Got it</div>
+      <div class="card"><ul class="list">${got.map(row).join("")}</ul></div>` : ""}`;
+
+  view.querySelectorAll("[data-wish]").forEach((b) =>
+    (b.onclick = () => openWish(data.items.find((w) => w.id === Number(b.dataset.wish)), left))
+  );
+}
+
+function openWish(w, left) {
+  const fit = w.price != null && !w.bought && left > 0
+    ? (w.price <= left
+      ? `Uses ${Math.max(1, Math.round((w.price / left) * 100))}% of this month's ${money(left)} left over.`
+      : `Costs ${money(w.price - left)} more than this month's ${money(left)} left over.`)
+    : "";
+  showSheet(`
+    ${w.image ? wishThumb(w, "hero") : ""}
+    <h2>${esc(w.name)}</h2>
+    <div class="muted small">${w.price != null ? money(w.price) + " · " : ""}${
+      w.bought ? `Bought ${shortDate(w.bought)}` : `Added ${shortDate(w.added)}, ${ago(daysSince(w.added))} ago`}</div>
+    ${fit ? `<p class="small">${fit}</p>` : ""}
+    ${w.note ? `<p class="small">${esc(w.note)}</p>` : ""}
+    <div class="actions">
+      ${w.url ? `<a class="btn" href="${esc(w.url)}" target="_blank" rel="noopener noreferrer">Open on ${esc(host(w.url))}</a>` : ""}
+      <button class="btn ghost" id="wbought">${w.bought ? "Move back to wishlist" : "I bought it"}</button>
+      <button class="btn ghost" id="wedit">Edit</button>
+      <button class="btn danger" id="wdel">Delete</button>
+    </div>`);
+  $("#wbought").onclick = async () => {
+    await api(`/api/wishlist/${w.id}/bought`, { method: "POST", body: { bought: !w.bought } });
+    sheet.close();
+    render();
+  };
+  $("#wedit").onclick = () => openWishForm(w);
+  $("#wdel").onclick = async () => {
+    if (!confirm(`Delete "${w.name}" from your wishlist?`)) return;
+    await api(`/api/wishlist/${w.id}`, { method: "DELETE" });
+    sheet.close();
+    render();
+  };
+}
+
+function openWishForm(w = null) {
+  let image = w?.image || null;
+  showSheet(`
+    <form id="wishform">
+      <h2>${w ? "Edit" : "Add to wishlist"}</h2>
+      <label class="field">Link
+        <input name="url" type="url" inputmode="url" placeholder="Paste a link" value="${esc(w?.url || "")}" autocomplete="off"></label>
+      <p class="muted small" id="wstatus" role="status"></p>
+      <div id="wimg">${image ? wishThumb({ image, name: "" }, "hero") : ""}</div>
+      <label class="field">Name
+        <input name="name" required maxlength="200" value="${esc(w?.name || "")}" autocomplete="off"></label>
+      <label class="field">Price (USD)
+        <input name="price" inputmode="decimal" placeholder="Optional" value="${w?.price ?? ""}" autocomplete="off"></label>
+      <label class="field">Note (optional)
+        <input name="note" maxlength="500" placeholder="Size, color…" value="${esc(w?.note || "")}" autocomplete="off"></label>
+      <div class="actions">
+        <button class="btn" type="submit">Save</button>
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+      </div>
+    </form>`);
+  const form = $("#wishform");
+  const msg = $("#wstatus");
+  let looked = w?.url || "";
+
+  async function lookUp() {
+    const url = form.url.value.trim();
+    if (!/^https?:\/\/\S+$/i.test(url) || url === looked) return;
+    looked = url;
+    msg.textContent = "Looking up the page…";
+    try {
+      const p = await api("/api/wishlist/preview", { method: "POST", body: { url } });
+      if (form.url.value.trim() !== url) return; // changed while we waited
+      if (p.name && !form.name.value) form.name.value = p.name;
+      if (p.price != null && !form.price.value) form.price.value = p.price.toFixed(2);
+      if (p.image) {
+        image = p.image;
+        $("#wimg").innerHTML = wishThumb({ image, name: "" }, "hero");
+      }
+      msg.textContent = p.name || p.price != null ? "" : "Couldn't read this page. Type the name and price yourself.";
+    } catch (e) {
+      msg.textContent = `${e.message}. Type the name and price yourself.`;
+    }
+  }
+  form.url.addEventListener("change", lookUp);
+  form.url.addEventListener("paste", () => setTimeout(lookUp, 0));
+  if (!w) setTimeout(() => form.url.focus(), 50);
+
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const raw = form.price.value.replace(/[$,\s]/g, "");
+    const price = raw ? parseFloat(raw) : null;
+    if (raw && !(price >= 0)) return alert("Enter a price like 49.99, or leave it empty.");
+    const body = { url: form.url.value.trim() || null, name: form.name.value.trim(), price, image, note: form.note.value };
+    try {
+      await api(w ? `/api/wishlist/${w.id}` : "/api/wishlist", { method: w ? "PUT" : "POST", body });
+      sheet.close();
+      render();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
 }
 
 // ---------- Banks ----------
