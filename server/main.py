@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import logging
 import os
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
@@ -129,11 +130,17 @@ def summary(start: str | None = None, end: str | None = None):
                 GROUP BY 1 HAVING total > 0 ORDER BY total DESC""",
             (s, e, *categories.SPENDING),
         ).fetchall()
-        by_day = dict(conn.execute(
+        # A refund offsets spending in its own category only, and never takes a
+        # category below zero: a refunded November flight can't make December's
+        # restaurants look free, or the month's total negative.
+        by_day: dict[str, float] = {}
+        for day, total in conn.execute(
             f"""SELECT t.date, SUM(t.amount) FROM transactions t
-                WHERE t.date BETWEEN ? AND ? AND {SPENDING_SQL} GROUP BY t.date""",
+                WHERE t.date BETWEEN ? AND ? AND {SPENDING_SQL}
+                GROUP BY t.date, COALESCE(t.user_category, t.category)""",
             (s, e, *categories.SPENDING),
-        ).fetchall())
+        ).fetchall():
+            by_day[day] = by_day.get(day, 0.0) + max(total, 0.0)
 
     days, d = [], date.fromisoformat(s)
     while d <= date.fromisoformat(e):
@@ -143,7 +150,7 @@ def summary(start: str | None = None, end: str | None = None):
     return {
         "start": s,
         "end": e,
-        "total": round(sum(x["total"] for x in days), 2),
+        "total": round(sum(r["total"] for r in by_cat), 2),
         "by_category": [
             {"category": r["category"], "total": round(r["total"], 2), "count": r["count"]}
             for r in by_cat
@@ -273,6 +280,10 @@ def link_exchange(body: LinkSuccess):
         )
         sync.save_accounts(conn, item_id, accounts)
     demo.clear()  # real data replaces the sample data
+    # Plaid is still preparing a new bank's history (and its categories) for a
+    # few minutes after linking, so sync again shortly instead of waiting a day.
+    for delay in (60, 300):
+        threading.Timer(delay, sync.sync_all).start()
     return sync.sync_all()
 
 
