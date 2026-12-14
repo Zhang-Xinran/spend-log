@@ -1,0 +1,503 @@
+"use strict";
+
+// ---------- small helpers ----------
+
+const $ = (sel, el = document) => el.querySelector(sel);
+const view = $("#view");
+const sheet = $("#sheet");
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const money = (n) => usd.format(n);
+
+// Dates are handled as local YYYY-MM-DD strings (toISOString would use UTC).
+const iso = (d) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const parse = (s) => { const [y, m, d] = s.split("-").map(Number); return new Date(y, m - 1, d); };
+const addDays = (s, n) => { const d = parse(s); d.setDate(d.getDate() + n); return iso(d); };
+const today = () => iso(new Date());
+
+function dayLabel(s) {
+  if (s === today()) return "Today";
+  if (s === addDays(today(), -1)) return "Yesterday";
+  return parse(s).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" });
+}
+const shortDate = (s) => parse(s).toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
+const COLORS = {
+  "Food & Drink": "#e07a3f",
+  "Groceries": "#6aa84f",
+  "Shopping": "#c2569b",
+  "Transport": "#3d85c6",
+  "Travel": "#0f9fb0",
+  "Bills & Rent": "#7a5cc2",
+  "Health": "#d64545",
+  "Personal Care": "#e3a6c0",
+  "Entertainment": "#f1b72f",
+  "Home": "#8c6d4f",
+  "Services": "#5f7c8a",
+  "Fees": "#9e9e9e",
+  "Gifts & Donations": "#e06666",
+  "Other": "#a0a0a0",
+  "Income": "#1f7a5a",
+  "Transfer": "#9e9e9e",
+  "Card Payment": "#9e9e9e",
+};
+const color = (c) => COLORS[c] || "#a0a0a0";
+
+// ---------- API ----------
+
+let status = null;
+
+async function api(path, opts = {}) {
+  const headers = { "Content-Type": "application/json" };
+  const pass = localStorage.getItem("passcode");
+  if (pass) headers["X-Passcode"] = pass;
+  const res = await fetch(path, {
+    ...opts,
+    headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  if (res.status === 401) {
+    await askPasscode();
+    return api(path, opts);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+  return data;
+}
+
+// ---------- navigation ----------
+
+const state = { tab: "day", day: today(), period: "month" };
+const TITLES = { day: "Spending", days: "History", cats: "Categories", banks: "Banks" };
+
+document.querySelectorAll(".tabs button").forEach((b) =>
+  b.addEventListener("click", () => go(b.dataset.tab))
+);
+$("#add").addEventListener("click", () => openAdd());
+
+function go(tab, extra = {}) {
+  Object.assign(state, { tab }, extra);
+  document.querySelectorAll(".tabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.tab === tab)
+  );
+  $("#title").textContent = TITLES[tab];
+  render();
+}
+
+async function render() {
+  const fn = { day: renderDay, days: renderDays, cats: renderCats, banks: renderBanks }[state.tab];
+  try {
+    await fn();
+  } catch (e) {
+    view.innerHTML = `<div class="notice err">${esc(e.message)}</div>`;
+  }
+}
+
+// ---------- shared pieces ----------
+
+function categoryStack(cats, total) {
+  if (!cats.length) return "";
+  const bars = cats
+    .map((c) => `<span style="width:${(c.total / total) * 100}%;background:${color(c.category)}"></span>`)
+    .join("");
+  const legend = cats
+    .map((c) => `<span><i class="dot" style="background:${color(c.category)}"></i>${esc(c.category)} ${money(c.total)}</span>`)
+    .join("");
+  return `<div class="stack">${bars}</div><div class="legend">${legend}</div>`;
+}
+
+function txList(txs, { showDate = false } = {}) {
+  if (!txs.length) return `<div class="empty">No transactions</div>`;
+  const items = txs.map((t) => {
+    const cls = !t.is_spending ? (t.amount < 0 ? "in" : "off") : t.amount < 0 ? "in" : "";
+    const amt = t.amount < 0 ? `+${money(-t.amount)}` : money(t.amount);
+    const sub = [showDate ? shortDate(t.date) : null, t.category, t.account].filter(Boolean).join(" · ");
+    const tags =
+      (t.pending ? `<span class="tag">pending</span>` : "") +
+      (!t.is_spending ? `<span class="tag">not counted</span>` : "");
+    return `<li><button class="row" data-id="${esc(t.id)}">
+        <span class="ico" style="background:${color(t.category)}">${esc(t.name.trim()[0] || "?")}</span>
+        <span class="main"><div class="name">${esc(t.name)}${tags}</div>
+        <div class="sub">${esc(sub)}${t.note ? " · " + esc(t.note) : ""}</div></span>
+        <span class="amt ${cls}">${amt}</span></button></li>`;
+  });
+  return `<ul class="list">${items.join("")}</ul>`;
+}
+
+function bindTxRows(root, txs, onChange) {
+  root.querySelectorAll(".row[data-id]").forEach((el) =>
+    el.addEventListener("click", () => openEdit(txs.find((t) => t.id === el.dataset.id), onChange))
+  );
+}
+
+// ---------- Day ----------
+
+async function renderDay() {
+  const d = state.day;
+  const [sum, txs] = await Promise.all([
+    api(`/api/summary?start=${d}&end=${d}`),
+    api(`/api/transactions?start=${d}&end=${d}`),
+  ]);
+  const spentCount = txs.filter((t) => t.is_spending).length;
+  view.innerHTML = `
+    <div class="card">
+      <div class="daynav">
+        <button id="prev" aria-label="Previous day">‹</button>
+        <div class="label">
+          <div class="muted small">${esc(dayLabel(d))}</div>
+          <div class="big">${money(sum.total)}</div>
+          <div class="muted small">${spentCount} purchase${spentCount === 1 ? "" : "s"}</div>
+        </div>
+        <button id="next" aria-label="Next day" ${d >= today() ? "disabled" : ""}>›</button>
+      </div>
+      ${categoryStack(sum.by_category, sum.total)}
+    </div>
+    <div class="card">${txList(txs)}</div>`;
+  $("#prev").onclick = () => go("day", { day: addDays(d, -1) });
+  $("#next").onclick = () => go("day", { day: addDays(d, 1) });
+  bindTxRows(view, txs, render);
+}
+
+// ---------- History ----------
+
+async function renderDays() {
+  const end = today();
+  const start = addDays(end, -29);
+  const sum = await api(`/api/summary?start=${start}&end=${end}`);
+  const max = Math.max(...sum.by_day.map((x) => x.total), 1);
+  const week = sum.by_day.slice(-7).reduce((a, x) => a + x.total, 0);
+
+  const bars = sum.by_day
+    .map((x) => {
+      const h = Math.max((x.total / max) * 100, 1.5);
+      const cls = (x.total <= 0 ? " zero" : "") + (x.date === end ? " today" : "");
+      return `<button data-day="${x.date}" aria-label="${shortDate(x.date)}: ${money(x.total)}"><span class="bar${cls}" style="height:${h}%"></span></button>`;
+    })
+    .join("");
+
+  const rows = [...sum.by_day]
+    .reverse()
+    .map((x) => `<li><button class="row" data-day="${x.date}">
+        <span class="main"><div class="name">${esc(dayLabel(x.date))}</div>
+        <div class="sub">${parse(x.date).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</div></span>
+        <span class="amt ${x.total <= 0 ? "off" : ""}">${money(x.total)}</span></button></li>`)
+    .join("");
+
+  view.innerHTML = `
+    <div class="card">
+      <div class="muted small">Last 30 days</div>
+      <div class="big">${money(sum.total)}</div>
+      <div class="muted small">${money(sum.total / 30)} a day on average · ${money(week)} in the last 7 days</div>
+      <div class="chart">${bars}</div>
+      <div class="axis"><span>${shortDate(start)}</span><span>Today</span></div>
+    </div>
+    <div class="section-title">Each day</div>
+    <div class="card"><ul class="list">${rows}</ul></div>`;
+
+  view.querySelectorAll("[data-day]").forEach((el) =>
+    el.addEventListener("click", () => go("day", { day: el.dataset.day }))
+  );
+}
+
+// ---------- Categories ----------
+
+function periodRange(p) {
+  const now = new Date();
+  if (p === "week") {
+    const d = new Date(now);
+    d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // back to Monday
+    return [iso(d), iso(now), "This week"];
+  }
+  if (p === "month") return [iso(new Date(now.getFullYear(), now.getMonth(), 1)), iso(now), "This month"];
+  const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+  const last = new Date(now.getFullYear(), now.getMonth(), 0);
+  return [iso(first), iso(last), first.toLocaleDateString("en-US", { month: "long" })];
+}
+
+async function renderCats() {
+  const [start, end, label] = periodRange(state.period);
+  const sum = await api(`/api/summary?start=${start}&end=${end}`);
+  const max = Math.max(...sum.by_category.map((c) => c.total), 1);
+
+  const rows = sum.by_category
+    .map((c) => `<button class="catrow" data-cat="${esc(c.category)}">
+        <div class="top"><span><i class="dot" style="background:${color(c.category)}"></i>${esc(c.category)}
+          <span class="muted small">· ${c.count}</span></span>
+          <span><b>${money(c.total)}</b> <span class="muted small">${Math.round((c.total / sum.total) * 100)}%</span></span></div>
+        <div class="meter"><span style="width:${(c.total / max) * 100}%;background:${color(c.category)}"></span></div>
+      </button>`)
+    .join("");
+
+  view.innerHTML = `
+    <div class="seg">
+      ${[["week", "This week"], ["month", "This month"], ["last", "Last month"]]
+        .map(([k, l]) => `<button data-p="${k}" class="${state.period === k ? "on" : ""}">${l}</button>`)
+        .join("")}
+    </div>
+    <div class="card">
+      <div class="muted small">${esc(label)} · ${shortDate(start)} – ${shortDate(end)}</div>
+      <div class="big">${money(sum.total)}</div>
+      ${categoryStack(sum.by_category, sum.total)}
+    </div>
+    <div class="card">${rows || `<div class="empty">No spending yet</div>`}</div>`;
+
+  view.querySelectorAll("[data-p]").forEach((b) => (b.onclick = () => go("cats", { period: b.dataset.p })));
+  view.querySelectorAll("[data-cat]").forEach((b) =>
+    (b.onclick = () => openCategory(b.dataset.cat, start, end, label))
+  );
+}
+
+async function openCategory(cat, start, end, label) {
+  const txs = await api(`/api/transactions?start=${start}&end=${end}&category=${encodeURIComponent(cat)}`);
+  const total = txs.filter((t) => t.is_spending).reduce((a, t) => a + t.amount, 0);
+  showSheet(`
+    <h2>${esc(cat)}</h2>
+    <div class="muted small">${esc(label)} · ${money(total)}</div>
+    <div style="margin-top:10px">${txList(txs, { showDate: true })}</div>
+    <div class="actions"><button class="btn ghost" data-close>Done</button></div>`);
+  bindTxRows(sheet, txs, render);
+}
+
+// ---------- Banks ----------
+
+async function renderBanks() {
+  status = await api("/api/status");
+  const items = await api("/api/accounts");
+  const demo = status.mode === "demo";
+  const last = status.last_synced ? new Date(status.last_synced).toLocaleString() : "never";
+
+  const cards = items
+    .map((it) => `<div class="card">
+        <div class="top" style="display:flex;justify-content:space-between;gap:8px">
+          <b>${esc(it.institution)}</b>
+          ${it.demo ? `<span class="badge">sample</span>` : ""}
+        </div>
+        <ul class="list" style="margin-top:6px">${it.accounts
+          .map((a) => `<li><div class="row" style="cursor:default"><span class="main">
+              <div class="name">${esc(a.name)}</div>
+              <div class="sub">${esc(a.subtype || a.type || "")}${a.mask ? " ···" + esc(a.mask) : ""}</div></span></div></li>`)
+          .join("")}</ul>
+        <button class="btn danger" data-remove="${esc(it.id)}" data-name="${esc(it.institution)}">
+          ${it.demo ? "Remove sample data" : "Disconnect"}</button>
+      </div>`)
+    .join("");
+
+  view.innerHTML = `
+    ${demo ? `<div class="notice"><b>Demo mode.</b> You're seeing sample spending. To connect your real banks,
+      add your Plaid keys to the <code>.env</code> file on the computer running Spend Log, then restart it.</div>` : ""}
+    ${cards || `<div class="card empty">No banks connected yet</div>`}
+    <button class="btn" id="connect" ${demo ? "disabled" : ""}>Connect a bank</button>
+    ${demo ? "" : `<button class="btn ghost" id="sync">Sync now</button>
+      <p class="muted small center">Syncs automatically every morning. Last synced: ${esc(last)}</p>`}`;
+
+  $("#connect").onclick = connectBank;
+  const syncBtn = $("#sync");
+  if (syncBtn) syncBtn.onclick = () => runSync(syncBtn);
+  view.querySelectorAll("[data-remove]").forEach((b) =>
+    (b.onclick = async () => {
+      if (!confirm(`Remove ${b.dataset.name} and its transactions from Spend Log?`)) return;
+      await api(`/api/items/${encodeURIComponent(b.dataset.remove)}`, { method: "DELETE" });
+      render();
+    })
+  );
+}
+
+async function runSync(btn) {
+  btn.disabled = true;
+  btn.textContent = "Syncing…";
+  try {
+    const r = await api("/api/sync", { method: "POST" });
+    const errs = r.errors.map((e) => `${e.institution}: ${e.message}`).join("\n");
+    alert(`${r.new} new transaction${r.new === 1 ? "" : "s"}.` + (errs ? `\n\nProblems:\n${errs}` : ""));
+  } catch (e) {
+    alert(e.message);
+  }
+  render();
+}
+
+function loadPlaidScript() {
+  if (window.Plaid) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.plaid.com/link/v2/stable/link-initialize.js";
+    s.onload = resolve;
+    s.onerror = () => reject(new Error("Couldn't load Plaid. Check your internet connection."));
+    document.head.appendChild(s);
+  });
+}
+
+async function connectBank() {
+  const btn = $("#connect");
+  btn.disabled = true;
+  try {
+    await loadPlaidScript();
+    const { link_token } = await api("/api/link/token", { method: "POST" });
+    const handler = window.Plaid.create({
+      token: link_token,
+      onSuccess: async (public_token, metadata) => {
+        view.innerHTML = `<div class="card empty">Connecting ${esc(metadata.institution?.name || "your bank")}…</div>`;
+        try {
+          await api("/api/link/exchange", {
+            method: "POST",
+            body: { public_token, institution: metadata.institution?.name },
+          });
+        } catch (e) {
+          alert(e.message);
+        }
+        render();
+      },
+      onExit: () => render(),
+    });
+    handler.open();
+  } catch (e) {
+    alert(e.message);
+    btn.disabled = false;
+  }
+}
+
+// ---------- sheets ----------
+
+function showSheet(html) {
+  sheet.innerHTML = html;
+  sheet.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => sheet.close()));
+  if (!sheet.open) sheet.showModal();
+}
+sheet.addEventListener("click", (e) => { if (e.target === sheet) sheet.close(); }); // tap outside
+
+function chips(selected, list) {
+  return `<div class="chips">${list
+    .map((c) => `<button type="button" class="chip ${c === selected ? "on" : ""}" data-chip="${esc(c)}">
+      <i class="dot" style="background:${color(c)}"></i>${esc(c)}</button>`)
+    .join("")}</div>`;
+}
+
+function bindChips(root) {
+  let value = $(".chip.on", root)?.dataset.chip;
+  root.querySelectorAll("[data-chip]").forEach((b) =>
+    (b.onclick = () => {
+      root.querySelectorAll(".chip").forEach((x) => x.classList.remove("on"));
+      b.classList.add("on");
+      value = b.dataset.chip;
+    })
+  );
+  return () => value;
+}
+
+function openAdd() {
+  const date = state.tab === "day" ? state.day : today();
+  showSheet(`
+    <form id="addform">
+      <h2>Add cash spending</h2>
+      <div class="muted small">For purchases your banks won't see.</div>
+      <label class="field">Amount (USD)
+        <input name="amount" inputmode="decimal" placeholder="0.00" required autocomplete="off"></label>
+      <label class="field">What for
+        <input name="name" placeholder="e.g. Farmers market" required maxlength="100" autocomplete="off"></label>
+      <div class="field" style="margin-top:14px"><span class="muted small" style="font-weight:600">Category</span>
+        ${chips("Food & Drink", status.categories)}</div>
+      <label class="field">Date <input name="date" type="date" value="${date}" max="${today()}" required></label>
+      <label class="field">Note (optional) <input name="note" maxlength="200" autocomplete="off"></label>
+      <div class="actions">
+        <button class="btn" type="submit">Save</button>
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+      </div>
+    </form>`);
+  const getCat = bindChips(sheet);
+  $("#addform").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const amount = parseFloat(String(f.get("amount")).replace(/[$,\s]/g, ""));
+    if (!(amount > 0)) return alert("Enter an amount above zero.");
+    try {
+      await api("/api/transactions", {
+        method: "POST",
+        body: { amount, name: f.get("name").trim(), category: getCat(), date: f.get("date"), note: f.get("note") || null },
+      });
+      sheet.close();
+      go("day", { day: f.get("date") });
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+}
+
+function openEdit(t, onChange) {
+  const amt = t.amount < 0 ? `+${money(-t.amount)}` : money(t.amount);
+  showSheet(`
+    <form id="editform">
+      <h2>${esc(t.name)}</h2>
+      <div class="muted small">${amt} · ${esc(dayLabel(t.date))} · ${esc(t.account)}${t.pending ? " · pending" : ""}</div>
+      ${t.description && t.description !== t.name ? `<div class="muted small">${esc(t.description)}</div>` : ""}
+      <div class="field" style="margin-top:14px"><span class="muted small" style="font-weight:600">Category</span>
+        ${chips(t.category, status.all_categories)}</div>
+      <p class="muted small">Income, Transfer and Card Payment aren't counted as spending.</p>
+      <label class="field">Note <input name="note" value="${esc(t.note || "")}" maxlength="200" autocomplete="off"></label>
+      <div class="actions">
+        <button class="btn" type="submit">Save</button>
+        ${t.manual ? `<button class="btn danger" type="button" id="del">Delete</button>` : ""}
+        <button class="btn ghost" type="button" data-close>Cancel</button>
+      </div>
+    </form>`);
+  const getCat = bindChips(sheet);
+  $("#editform").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/transactions/${encodeURIComponent(t.id)}`, {
+        method: "PATCH",
+        body: { category: getCat(), note: new FormData(e.target).get("note") },
+      });
+      sheet.close();
+      onChange();
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+  const del = $("#del");
+  if (del) del.onclick = async () => {
+    if (!confirm("Delete this entry?")) return;
+    await api(`/api/transactions/${encodeURIComponent(t.id)}`, { method: "DELETE" });
+    sheet.close();
+    onChange();
+  };
+}
+
+function askPasscode() {
+  return new Promise((resolve) => {
+    showSheet(`
+      <form id="passform">
+        <h2>Enter passcode</h2>
+        <label class="field">Passcode <input name="p" type="password" required autocomplete="current-password"></label>
+        <div class="actions"><button class="btn" type="submit">Unlock</button></div>
+      </form>`);
+    sheet.oncancel = (e) => e.preventDefault(); // can't dismiss without a passcode
+    $("#passform").onsubmit = (e) => {
+      e.preventDefault();
+      localStorage.setItem("passcode", new FormData(e.target).get("p"));
+      sheet.oncancel = null;
+      sheet.close();
+      resolve();
+    };
+  });
+}
+
+// ---------- start ----------
+
+(async function start() {
+  status = await api("/api/status");
+  if (status.mode !== "production") {
+    const badge = $("#mode");
+    badge.textContent = status.mode === "demo" ? "Demo" : "Sandbox";
+    badge.hidden = false;
+  }
+  if (status.passcode_required && !localStorage.getItem("passcode")) await askPasscode();
+  const tab = location.hash.slice(1);
+  go(tab in TITLES ? tab : "day");
+})();
+
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}

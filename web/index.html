@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Spend Log">
+  <meta name="theme-color" content="#f6f5f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#151515" media="(prefers-color-scheme: dark)">
+  <title>Spend Log</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="title">Today</h1>
+    <span id="mode" class="badge" hidden></span>
+  </header>
+
+  <main id="view" aria-live="polite"></main>
+
+  <button id="add" class="fab" aria-label="Add a cash expense">+</button>
+
+  <nav class="tabs" aria-label="Sections">
+    <button data-tab="day" class="active"><span class="ti">◷</span>Day</button>
+    <button data-tab="days"><span class="ti">▥</span>History</button>
+    <button data-tab="cats"><span class="ti">◔</span>Categories</button>
+    <button data-tab="banks"><span class="ti">⌂</span>Banks</button>
+  </nav>
+
+  <dialog id="sheet" class="sheet"></dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>

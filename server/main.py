@@ -1,0 +1,306 @@
+"""Spend Log server: syncs bank transactions daily and serves the phone app."""
+
+import asyncio
+import hmac
+import logging
+import os
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+
+from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+from pydantic import BaseModel, Field  # noqa: E402
+
+import categories  # noqa: E402
+import db  # noqa: E402
+import demo  # noqa: E402
+import plaid_client  # noqa: E402
+import sync  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+log = logging.getLogger("spend-log")
+
+SYNC_HOUR = int(os.getenv("SYNC_HOUR", "6"))  # local hour for the daily sync
+PASSCODE = os.getenv("APP_PASSCODE", "")
+
+
+async def daily_sync_loop():
+    while True:
+        now = datetime.now()
+        next_run = now.replace(hour=SYNC_HOUR, minute=0, second=0, microsecond=0)
+        if next_run <= now:
+            next_run += timedelta(days=1)
+        await asyncio.sleep((next_run - now).total_seconds())
+        result = await asyncio.to_thread(sync.sync_all)
+        log.info("Daily sync: %s", result)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.init()
+    if plaid_client.configured():
+        log.info("Plaid %s mode", plaid_client.env())
+        await asyncio.to_thread(sync.sync_all)
+    else:
+        log.info("No Plaid keys in .env: running in demo mode with sample data")
+        demo.seed()
+    task = asyncio.create_task(daily_sync_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="Spend Log", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def require_passcode(request: Request, call_next):
+    if PASSCODE and request.url.path.startswith("/api/") and request.url.path != "/api/status":
+        given = request.headers.get("x-passcode", "")
+        if not hmac.compare_digest(given.encode(), PASSCODE.encode()):
+            return JSONResponse({"detail": "Passcode required"}, status_code=401)
+    return await call_next(request)
+
+
+# ---------- helpers ----------
+
+SPENDING_SQL = "COALESCE(t.user_category, t.category) IN ({})".format(
+    ",".join("?" * len(categories.SPENDING))
+)
+
+
+def parse_range(start: str | None, end: str | None) -> tuple[str, str]:
+    try:
+        e = date.fromisoformat(end) if end else date.today()
+        s = date.fromisoformat(start) if start else e
+    except ValueError:
+        raise HTTPException(400, "Dates must be YYYY-MM-DD")
+    if s > e:
+        raise HTTPException(400, "start is after end")
+    return s.isoformat(), e.isoformat()
+
+
+def tx_row(r) -> dict:
+    return {
+        "id": r["id"],
+        "date": r["date"],
+        "name": r["merchant"] or r["name"],
+        "description": r["name"],
+        "amount": r["amount"],
+        "category": r["user_category"] or r["category"],
+        "note": r["note"],
+        "pending": bool(r["pending"]),
+        "manual": bool(r["manual"]),
+        "account": r["account_name"] or "Cash",
+        "is_spending": (r["user_category"] or r["category"]) in categories.SPENDING,
+    }
+
+
+# ---------- API ----------
+
+@app.get("/api/status")
+def status():
+    with db.connect() as conn:
+        last = conn.execute("SELECT MAX(last_synced) FROM items").fetchone()[0]
+    return {
+        "mode": plaid_client.env() if plaid_client.configured() else "demo",
+        "last_synced": last,
+        "passcode_required": bool(PASSCODE),
+        "categories": categories.SPENDING,
+        "all_categories": categories.ALL,
+    }
+
+
+@app.get("/api/summary")
+def summary(start: str | None = None, end: str | None = None):
+    s, e = parse_range(start, end)
+    with db.connect() as conn:
+        by_cat = conn.execute(
+            f"""SELECT COALESCE(t.user_category, t.category) AS category,
+                       SUM(t.amount) AS total, COUNT(*) AS count
+                FROM transactions t WHERE t.date BETWEEN ? AND ? AND {SPENDING_SQL}
+                GROUP BY 1 HAVING total > 0 ORDER BY total DESC""",
+            (s, e, *categories.SPENDING),
+        ).fetchall()
+        by_day = dict(conn.execute(
+            f"""SELECT t.date, SUM(t.amount) FROM transactions t
+                WHERE t.date BETWEEN ? AND ? AND {SPENDING_SQL} GROUP BY t.date""",
+            (s, e, *categories.SPENDING),
+        ).fetchall())
+
+    days, d = [], date.fromisoformat(s)
+    while d <= date.fromisoformat(e):
+        days.append({"date": d.isoformat(), "total": round(by_day.get(d.isoformat(), 0.0), 2)})
+        d += timedelta(days=1)
+
+    return {
+        "start": s,
+        "end": e,
+        "total": round(sum(x["total"] for x in days), 2),
+        "by_category": [
+            {"category": r["category"], "total": round(r["total"], 2), "count": r["count"]}
+            for r in by_cat
+        ],
+        "by_day": days,
+    }
+
+
+@app.get("/api/transactions")
+def list_transactions(start: str | None = None, end: str | None = None, category: str | None = None):
+    s, e = parse_range(start, end)
+    sql = """SELECT t.*, a.name AS account_name FROM transactions t
+             LEFT JOIN accounts a ON a.id = t.account_id
+             WHERE t.date BETWEEN ? AND ?"""
+    args: list = [s, e]
+    if category:
+        sql += " AND COALESCE(t.user_category, t.category) = ?"
+        args.append(category)
+    sql += " ORDER BY t.date DESC, t.rowid DESC"
+    with db.connect() as conn:
+        return [tx_row(r) for r in conn.execute(sql, args).fetchall()]
+
+
+class NewTransaction(BaseModel):
+    date: str
+    name: str = Field(min_length=1, max_length=100)
+    amount: float = Field(gt=0)
+    category: str
+    note: str | None = None
+
+
+@app.post("/api/transactions")
+def add_transaction(body: NewTransaction):
+    parse_range(body.date, body.date)
+    if body.category not in categories.ALL:
+        raise HTTPException(400, "Unknown category")
+    tx_id = f"manual-{uuid.uuid4()}"
+    with db.connect() as conn:
+        conn.execute(
+            """INSERT INTO transactions (id, account_id, date, name, merchant, amount, category, note, manual)
+               VALUES (?, NULL, ?, ?, ?, ?, ?, ?, 1)""",
+            (tx_id, body.date, body.name, body.name, round(body.amount, 2), body.category, body.note),
+        )
+    return {"id": tx_id}
+
+
+class TransactionUpdate(BaseModel):
+    category: str | None = None
+    note: str | None = None
+
+
+@app.patch("/api/transactions/{tx_id}")
+def update_transaction(tx_id: str, body: TransactionUpdate):
+    if body.category is not None and body.category not in categories.ALL:
+        raise HTTPException(400, "Unknown category")
+    with db.connect() as conn:
+        if not conn.execute("SELECT 1 FROM transactions WHERE id = ?", (tx_id,)).fetchone():
+            raise HTTPException(404, "Transaction not found")
+        if body.category is not None:
+            conn.execute("UPDATE transactions SET user_category = ? WHERE id = ?", (body.category, tx_id))
+        if body.note is not None:
+            conn.execute("UPDATE transactions SET note = ? WHERE id = ?", (body.note or None, tx_id))
+    return {"ok": True}
+
+
+@app.delete("/api/transactions/{tx_id}")
+def delete_transaction(tx_id: str):
+    with db.connect() as conn:
+        cur = conn.execute("DELETE FROM transactions WHERE id = ? AND manual = 1", (tx_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Only entries you added by hand can be deleted")
+    return {"ok": True}
+
+
+@app.get("/api/accounts")
+def list_accounts():
+    with db.connect() as conn:
+        items = conn.execute("SELECT id, institution, last_synced FROM items").fetchall()
+        return [
+            {
+                "id": i["id"],
+                "institution": i["institution"],
+                "last_synced": i["last_synced"],
+                "demo": i["id"] == demo.DEMO_ITEM,
+                "accounts": [
+                    dict(a) for a in conn.execute(
+                        "SELECT name, mask, type, subtype FROM accounts WHERE item_id = ? ORDER BY name",
+                        (i["id"],),
+                    ).fetchall()
+                ],
+            }
+            for i in items
+        ]
+
+
+def _need_plaid():
+    if not plaid_client.configured():
+        raise HTTPException(400, "Add your Plaid keys to .env to connect a bank")
+
+
+@app.post("/api/link/token")
+def link_token():
+    _need_plaid()
+    try:
+        return {"link_token": plaid_client.create_link_token("spend-log-owner")}
+    except plaid_client.PlaidError as e:
+        raise HTTPException(502, str(e))
+
+
+class LinkSuccess(BaseModel):
+    public_token: str
+    institution: str | None = None
+
+
+@app.post("/api/link/exchange")
+def link_exchange(body: LinkSuccess):
+    _need_plaid()
+    try:
+        access_token, item_id = plaid_client.exchange_public_token(body.public_token)
+        accounts = plaid_client.get_accounts(access_token)
+    except plaid_client.PlaidError as e:
+        raise HTTPException(502, str(e))
+    with db.connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO items (id, access_token, institution) VALUES (?, ?, ?)",
+            (item_id, access_token, body.institution or "Bank"),
+        )
+        sync.save_accounts(conn, item_id, accounts)
+    demo.clear()  # real data replaces the sample data
+    return sync.sync_all()
+
+
+@app.post("/api/sync")
+def sync_now():
+    return sync.sync_all()
+
+
+@app.delete("/api/items/{item_id}")
+def remove_bank(item_id: str):
+    with db.connect() as conn:
+        item = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    if not item:
+        raise HTTPException(404, "Bank not found")
+    if item_id == demo.DEMO_ITEM:
+        demo.clear()
+        return {"ok": True}
+    try:
+        plaid_client.remove_item(item["access_token"])
+    except plaid_client.PlaidError as e:
+        log.warning("Plaid could not remove %s: %s", item["institution"], e)
+    with db.connect() as conn:
+        conn.execute(
+            "DELETE FROM transactions WHERE account_id IN (SELECT id FROM accounts WHERE item_id = ?)",
+            (item_id,),
+        )
+        conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+    return {"ok": True}
+
+
+app.mount("/", StaticFiles(directory=ROOT / "web", html=True), name="web")
