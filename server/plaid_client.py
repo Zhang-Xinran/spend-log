@@ -74,6 +74,8 @@ def create_link_token(user_id: str) -> str:
         # send you back here. Plaid only allows HTTPS addresses registered in its
         # dashboard (Developers > API > Allowed redirect URIs).
         **({"redirect_uri": os.environ["PLAID_REDIRECT_URI"]} if os.getenv("PLAID_REDIRECT_URI") else {}),
+        # Plaid calls this address when a bank has new transactions.
+        **({"webhook": os.environ["PLAID_WEBHOOK_URL"]} if os.getenv("PLAID_WEBHOOK_URL") else {}),
     })
     return resp["link_token"]
 
@@ -112,6 +114,14 @@ def sync_transactions(access_token: str, cursor: str | None) -> dict:
             if e.code != "TRANSACTIONS_SYNC_MUTATION_DURING_PAGINATION":
                 raise
     raise PlaidError("SYNC_FAILED", "Transactions kept changing during sync; try again later")
+
+
+def update_webhook(access_token: str, url: str) -> None:
+    _post("/item/webhook/update", {"access_token": access_token, "webhook": url})
+
+
+def webhook_verification_key(key_id: str) -> dict:
+    return _post("/webhook_verification_key/get", {"key_id": key_id})["key"]
 
 
 def remove_item(access_token: str) -> None:

@@ -62,5 +62,11 @@ The server refuses to start on Fly without `APP_PASSWORD`. Sign-in lasts 90 days
 per device; 5 wrong passwords from one address (or 20 overall) in a short time
 pause sign-in attempts. Data is stored on the `spend_log_data` volume.
 
+New transactions arrive as soon as Plaid has them: `PLAID_WEBHOOK_URL` in
+`fly.toml` tells Plaid to call `/api/plaid/webhook`, which checks Plaid's
+signature on every call and then syncs that bank. Banks are switched to the
+current address automatically when the server starts. The nightly sync at
+`SYNC_HOUR` still runs as a backup.
+
 Your bank access tokens are stored only in the app's database: `data/spend-log.db`\non your computer, or the Fly volume in the cloud.
 `.env` and `data/` are never committed.
