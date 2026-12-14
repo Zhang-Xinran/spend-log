@@ -26,6 +26,7 @@ import db  # noqa: E402
 import demo  # noqa: E402
 import plaid_client  # noqa: E402
 import sync  # noqa: E402
+import wishlist  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 log = logging.getLogger("spend-log")
@@ -338,6 +339,107 @@ def delete_transaction(tx_id: str):
         cur = conn.execute("DELETE FROM transactions WHERE id = ? AND manual = 1", (tx_id,))
     if cur.rowcount == 0:
         raise HTTPException(404, "Only entries you added by hand can be deleted")
+    return {"ok": True}
+
+
+# ---------- wishlist ----------
+
+def wish_row(r) -> dict:
+    return {k: r[k] for k in ("id", "url", "name", "price", "image", "note", "added", "bought")}
+
+
+@app.get("/api/wishlist")
+def list_wishes():
+    today = date.today()
+    first = today.replace(day=1).isoformat()
+    with db.connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM wishlist ORDER BY bought IS NOT NULL, COALESCE(bought, added) DESC, id DESC"
+        ).fetchall()
+        earned = income.income_total(conn, first, today.isoformat())
+        spent = spending_total(conn, first, today.isoformat())
+    items = [wish_row(r) for r in rows]
+    return {
+        "items": items,
+        "total": round(sum(i["price"] or 0 for i in items if not i["bought"]), 2),
+        "left_over": round(earned - spent, 2),
+    }
+
+
+class WishPreview(BaseModel):
+    url: str = Field(max_length=2000)
+
+
+@app.post("/api/wishlist/preview")
+def wish_preview(body: WishPreview):
+    try:
+        return wishlist.preview(body.url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except wishlist.PreviewError as e:
+        raise HTTPException(422, str(e))
+
+
+class Wish(BaseModel):
+    url: str | None = Field(None, max_length=2000)
+    name: str = Field(min_length=1, max_length=200)
+    price: float | None = Field(None, ge=0, lt=1_000_000)
+    image: str | None = Field(None, max_length=2000)
+    note: str | None = Field(None, max_length=500)
+
+
+def _wish_values(body: Wish) -> tuple:
+    try:
+        url = wishlist.clean_url(body.url) if body.url and body.url.strip() else None
+        image = wishlist.clean_url(body.image) if body.image else None
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    price = round(body.price, 2) if body.price is not None else None
+    return url, body.name.strip(), price, image, (body.note or "").strip() or None
+
+
+@app.post("/api/wishlist")
+def add_wish(body: Wish):
+    with db.connect() as conn:
+        cur = conn.execute(
+            "INSERT INTO wishlist (url, name, price, image, note, added) VALUES (?, ?, ?, ?, ?, ?)",
+            (*_wish_values(body), date.today().isoformat()),
+        )
+    return {"id": cur.lastrowid}
+
+
+@app.put("/api/wishlist/{wish_id}")
+def edit_wish(wish_id: int, body: Wish):
+    with db.connect() as conn:
+        cur = conn.execute(
+            "UPDATE wishlist SET url = ?, name = ?, price = ?, image = ?, note = ? WHERE id = ?",
+            (*_wish_values(body), wish_id),
+        )
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Not on your wishlist")
+    return {"ok": True}
+
+
+class WishBought(BaseModel):
+    bought: bool
+
+
+@app.post("/api/wishlist/{wish_id}/bought")
+def mark_bought(wish_id: int, body: WishBought):
+    with db.connect() as conn:
+        cur = conn.execute("UPDATE wishlist SET bought = ? WHERE id = ?",
+                           (date.today().isoformat() if body.bought else None, wish_id))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Not on your wishlist")
+    return {"ok": True}
+
+
+@app.delete("/api/wishlist/{wish_id}")
+def delete_wish(wish_id: int):
+    with db.connect() as conn:
+        cur = conn.execute("DELETE FROM wishlist WHERE id = ?", (wish_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(404, "Not on your wishlist")
     return {"ok": True}
 
 
