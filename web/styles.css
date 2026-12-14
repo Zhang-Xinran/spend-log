@@ -294,3 +294,15 @@ label.field { display: block; margin: 14px 0 0; font-size: 13px; font-weight: 60
 .notice.err { background: #f7d6d3; color: #5c1410; }
 
 .empty { padding: 28px 8px; text-align: center; color: var(--muted); }
+
+/* Income */
+.big.in, b.in { color: var(--income); }
+b.over { color: #c0392b; }
+.mchart { display: flex; gap: 4px; height: 130px; margin-top: 12px; }
+.mcol { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.mbars { flex: 1; display: flex; align-items: flex-end; gap: 2px; }
+.mbar { flex: 1; border-radius: 2px 2px 1px 1px; min-height: 2px; }
+.mbar.in { background: var(--income); }
+.mbar.out { background: var(--muted); opacity: 0.45; }
+.mlabel { text-align: center; font-size: 11px; color: var(--muted); margin-top: 4px; }
+.legend { display: flex; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 8px; }

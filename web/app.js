@@ -68,8 +68,8 @@ async function api(path, opts = {}) {
 
 // ---------- navigation ----------
 
-const state = { tab: "day", day: today(), period: "month" };
-const TITLES = { day: "Spending", days: "History", cats: "Categories", banks: "Banks" };
+const state = { tab: "day", day: today(), period: "month", iperiod: "month" };
+const TITLES = { day: "Spending", days: "History", cats: "Categories", income: "Income", banks: "Banks" };
 
 document.querySelectorAll(".tabs button").forEach((b) =>
   b.addEventListener("click", () => go(b.dataset.tab))
@@ -86,7 +86,7 @@ function go(tab, extra = {}) {
 }
 
 async function render() {
-  const fn = { day: renderDay, days: renderDays, cats: renderCats, banks: renderBanks }[state.tab];
+  const fn = { day: renderDay, days: renderDays, cats: renderCats, income: renderIncome, banks: renderBanks }[state.tab];
   try {
     await fn();
   } catch (e) {
@@ -257,6 +257,84 @@ async function openCategory(cat, start, end, label) {
     <div style="margin-top:10px">${txList(txs, { showDate: true })}</div>
     <div class="actions"><button class="btn ghost" data-close>Done</button></div>`);
   bindTxRows(sheet, txs, render);
+}
+
+// ---------- Income ----------
+
+function incomeRange(p) {
+  const now = new Date();
+  if (p === "year") return [iso(new Date(now.getFullYear(), 0, 1)), iso(now), String(now.getFullYear())];
+  return periodRange(p);
+}
+
+async function renderIncome() {
+  const [start, end, label] = incomeRange(state.iperiod);
+  const inc = await api(`/api/income?start=${start}&end=${end}`);
+  const maxSrc = Math.max(...inc.by_source.map((s) => s.total), 1);
+  const maxMonth = Math.max(...inc.by_month.flatMap((m) => [m.income, m.spent]), 1);
+  const left = inc.left_over;
+
+  const months = inc.by_month
+    .map((m) => {
+      const name = parse(m.month + "-01").toLocaleDateString("en-US", { month: "short" });
+      return `<div class="mcol" aria-label="${name}: earned ${money(m.income)}, spent ${money(m.spent)}">
+          <div class="mbars"><span class="mbar in" style="height:${Math.max((m.income / maxMonth) * 100, 1)}%"></span>
+          <span class="mbar out" style="height:${Math.max((m.spent / maxMonth) * 100, 1)}%"></span></div>
+          <div class="mlabel">${name[0]}</div></div>`;
+    })
+    .join("");
+
+  const sources = inc.by_source
+    .map((s) => `<button class="catrow" data-src="${esc(s.source)}">
+        <div class="top"><span>${esc(s.source)} <span class="muted small">· ${s.count}</span></span>
+          <span><b class="in">+${money(s.total)}</b></span></div>
+        <div class="meter"><span style="width:${(s.total / maxSrc) * 100}%;background:var(--income)"></span></div>
+      </button>`)
+    .join("");
+
+  view.innerHTML = `
+    <div class="seg">
+      ${[["month", "This month"], ["last", "Last month"], ["year", "This year"]]
+        .map(([k, l]) => `<button data-p="${k}" class="${state.iperiod === k ? "on" : ""}">${l}</button>`)
+        .join("")}
+    </div>
+    <div class="card">
+      <div class="muted small">${esc(label)} · ${shortDate(start)} – ${shortDate(end)}</div>
+      <div class="big in">+${money(inc.total)}</div>
+      <div class="muted small">Spent ${money(inc.spent)} ·
+        ${left >= 0 ? `<b class="in">${money(left)} left over</b>` : `<b class="over">${money(-left)} more spent than earned</b>`}</div>
+    </div>
+    <div class="card">
+      <div class="muted small">Last 12 months</div>
+      <div class="mchart">${months}</div>
+      <div class="legend"><span><i class="dot" style="background:var(--income)"></i>Earned</span>
+        <span><i class="dot" style="background:var(--muted)"></i>Spent</span></div>
+    </div>
+    <div class="section-title">Where it came from</div>
+    <div class="card">${sources || `<div class="empty">No income in this period</div>`}</div>
+    ${inc.other_in.length ? `
+      <div class="section-title">Other money in · not counted</div>
+      <div class="card">
+        <p class="muted small" style="margin:0 0 8px">${money(inc.other_in_total)} came in from outside your connected
+          accounts, such as Zelle from a friend. Moves between your own accounts are left out.
+          Tap one and set its category to Income to count it.</p>
+        ${txList(inc.other_in, { showDate: true })}
+      </div>` : ""}`;
+
+  view.querySelectorAll("[data-p]").forEach((b) => (b.onclick = () => go("income", { iperiod: b.dataset.p })));
+  view.querySelectorAll("[data-src]").forEach((b) =>
+    (b.onclick = () => {
+      const txs = inc.transactions.filter((t) => t.source === b.dataset.src);
+      const total = txs.reduce((a, t) => a - t.amount, 0);
+      showSheet(`
+        <h2>${esc(b.dataset.src)}</h2>
+        <div class="muted small">${esc(label)} · +${money(total)}</div>
+        <div style="margin-top:10px">${txList(txs, { showDate: true })}</div>
+        <div class="actions"><button class="btn ghost" data-close>Done</button></div>`);
+      bindTxRows(sheet, txs, render);
+    })
+  );
+  bindTxRows(view, inc.other_in, render);
 }
 
 // ---------- Banks ----------
