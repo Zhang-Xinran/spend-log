@@ -38,10 +38,29 @@ With no Plaid keys, the app runs in **demo mode** with sample spending.
    **Banks** tab (username `user_good`, password `pass_good`).
 3. When it works, request production access in the Plaid dashboard, switch to
    `PLAID_ENV=production` with your production secret, and connect your real banks.
-4. Set `APP_PASSCODE` in `.env` before connecting real banks.
+4. Set `APP_PASSWORD` in `.env` before connecting real banks.
 
-Some banks (such as Chase) use OAuth and need an HTTPS address registered with
-Plaid as a redirect URI; that is not set up yet.
+Chase, Bank of America and other banks that sign you in on their own site
+(OAuth) need an HTTPS address: set `PLAID_REDIRECT_URI` and add the same address
+in the Plaid dashboard under **Developers > API > Allowed redirect URIs**. Connect
+these banks from Safari rather than the home-screen app, so the bank's sign-in
+returns to the same browser.
 
-Your bank access tokens are stored only in `data/spend-log.db` on your computer.
+## Run it in the cloud (Fly.io)
+
+So the daily sync runs and the phone works without your computer on:
+
+```sh
+fly apps create <name>
+fly volumes create spend_log_data --region sjc --size 1 --app <name>
+fly secrets set --app <name> PLAID_CLIENT_ID=... PLAID_SECRET=... PLAID_ENV=sandbox \
+  APP_PASSWORD=... SESSION_SECRET=... PLAID_REDIRECT_URI=https://<name>.fly.dev/
+fly deploy --app <name>
+```
+
+The server refuses to start on Fly without `APP_PASSWORD`. Sign-in lasts 90 days
+per device; 5 wrong passwords from one address (or 20 overall) in a short time
+pause sign-in attempts. Data is stored on the `spend_log_data` volume.
+
+Your bank access tokens are stored only in the app's database: `data/spend-log.db`\non your computer, or the Fly volume in the cloud.
 `.env` and `data/` are never committed.

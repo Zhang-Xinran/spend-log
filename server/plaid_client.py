@@ -70,6 +70,10 @@ def create_link_token(user_id: str) -> str:
         "user": {"client_user_id": user_id},
         "products": ["transactions"],
         "transactions": {"days_requested": 365},
+        # Banks like Chase and Bank of America sign you in on their own site, then
+        # send you back here. Plaid only allows HTTPS addresses registered in its
+        # dashboard (Developers > API > Allowed redirect URIs).
+        **({"redirect_uri": os.environ["PLAID_REDIRECT_URI"]} if os.getenv("PLAID_REDIRECT_URI") else {}),
     })
     return resp["link_token"]
 

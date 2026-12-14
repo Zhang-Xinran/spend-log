@@ -52,16 +52,13 @@ const color = (c) => COLORS[c] || "#a0a0a0";
 let status = null;
 
 async function api(path, opts = {}) {
-  const headers = { "Content-Type": "application/json" };
-  const pass = localStorage.getItem("passcode");
-  if (pass) headers["X-Passcode"] = pass;
   const res = await fetch(path, {
     ...opts,
-    headers,
+    headers: { "Content-Type": "application/json" },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
-  if (res.status === 401) {
-    await askPasscode();
+  if (res.status === 401 && !path.startsWith("/api/login")) {
+    await signIn();
     return api(path, opts);
   }
   const data = await res.json().catch(() => ({}));
@@ -292,7 +289,14 @@ async function renderBanks() {
     ${cards || `<div class="card empty">No banks connected yet</div>`}
     <button class="btn" id="connect" ${demo ? "disabled" : ""}>Connect a bank</button>
     ${demo ? "" : `<button class="btn ghost" id="sync">Sync now</button>
-      <p class="muted small center">Syncs automatically every morning. Last synced: ${esc(last)}</p>`}`;
+      <p class="muted small center">Syncs automatically every morning. Last synced: ${esc(last)}</p>`}
+    ${status.login_required ? `<button class="btn ghost" id="signout">Sign out</button>` : ""}`;
+
+  const out = $("#signout");
+  if (out) out.onclick = async () => {
+    await api("/api/logout", { method: "POST" });
+    location.reload();
+  };
 
   $("#connect").onclick = connectBank;
   const syncBtn = $("#sync");
@@ -336,27 +340,63 @@ async function connectBank() {
   try {
     await loadPlaidScript();
     const { link_token } = await api("/api/link/token", { method: "POST" });
-    const handler = window.Plaid.create({
-      token: link_token,
-      onSuccess: async (public_token, metadata) => {
-        view.innerHTML = `<div class="card empty">Connecting ${esc(metadata.institution?.name || "your bank")}…</div>`;
-        try {
-          await api("/api/link/exchange", {
-            method: "POST",
-            body: { public_token, institution: metadata.institution?.name },
-          });
-        } catch (e) {
-          alert(e.message);
-        }
-        render();
-      },
-      onExit: () => render(),
-    });
-    handler.open();
+    openLink(link_token);
   } catch (e) {
     alert(e.message);
     btn.disabled = false;
   }
+}
+
+// Chase, Bank of America and some other banks sign you in on their own site and
+// then send you back to this page with ?oauth_state_id=…. Plaid Link must then
+// be reopened with the same link token to finish connecting.
+const LINK_TOKEN = "plaid_link_token";
+
+function openLink(token, receivedRedirectUri) {
+  localStorage.setItem(LINK_TOKEN, token);
+  const done = () => localStorage.removeItem(LINK_TOKEN);
+  const handler = window.Plaid.create({
+    token,
+    ...(receivedRedirectUri ? { receivedRedirectUri } : {}),
+    onSuccess: async (public_token, metadata) => {
+      done();
+      view.innerHTML = `<div class="card empty">Connecting ${esc(metadata.institution?.name || "your bank")}…</div>`;
+      try {
+        await api("/api/link/exchange", {
+          method: "POST",
+          body: { public_token, institution: metadata.institution?.name },
+        });
+      } catch (e) {
+        alert(e.message);
+      }
+      render();
+    },
+    onExit: () => {
+      done();
+      render();
+    },
+  });
+  handler.open();
+}
+
+async function resumeBankSignIn() {
+  if (!new URLSearchParams(location.search).has("oauth_state_id")) return false;
+  const redirect = location.href;
+  history.replaceState(null, "", "/#banks");
+  const token = localStorage.getItem(LINK_TOKEN);
+  if (!token) {
+    alert("The bank sign-in came back to a different browser than the one it started in. " +
+      "Please connect this bank again from Safari, not from the home-screen app.");
+    return false;
+  }
+  try {
+    await loadPlaidScript();
+    go("banks");
+    openLink(token, redirect);
+  } catch (e) {
+    alert(e.message);
+  }
+  return true;
 }
 
 // ---------- sheets ----------
@@ -465,23 +505,37 @@ function openEdit(t, onChange) {
   };
 }
 
-function askPasscode() {
-  return new Promise((resolve) => {
+// Several requests can hit 401 at once; they all wait for the same sign-in.
+let signingIn = null;
+
+function signIn() {
+  signingIn ||= new Promise((resolve) => {
     showSheet(`
-      <form id="passform">
-        <h2>Enter passcode</h2>
-        <label class="field">Passcode <input name="p" type="password" required autocomplete="current-password"></label>
-        <div class="actions"><button class="btn" type="submit">Unlock</button></div>
+      <form id="loginform">
+        <h2>Sign in</h2>
+        <input type="text" name="username" value="Spend Log" autocomplete="username" hidden>
+        <label class="field">Password <input name="p" type="password" required autocomplete="current-password"></label>
+        <p class="muted small" id="loginerr" role="alert"></p>
+        <div class="actions"><button class="btn" type="submit">Sign in</button></div>
       </form>`);
-    sheet.oncancel = (e) => e.preventDefault(); // can't dismiss without a passcode
-    $("#passform").onsubmit = (e) => {
+    sheet.oncancel = (e) => e.preventDefault(); // can't dismiss without signing in
+    $("#loginform").onsubmit = async (e) => {
       e.preventDefault();
-      localStorage.setItem("passcode", new FormData(e.target).get("p"));
-      sheet.oncancel = null;
-      sheet.close();
-      resolve();
+      const btn = e.target.querySelector("button");
+      btn.disabled = true;
+      try {
+        await api("/api/login", { method: "POST", body: { password: new FormData(e.target).get("p") } });
+        sheet.oncancel = null;
+        sheet.close();
+        signingIn = null;
+        resolve();
+      } catch (err) {
+        $("#loginerr").textContent = err.message;
+        btn.disabled = false;
+      }
     };
   });
+  return signingIn;
 }
 
 // ---------- start ----------
@@ -493,7 +547,7 @@ function askPasscode() {
     badge.textContent = status.mode === "demo" ? "Demo" : "Sandbox";
     badge.hidden = false;
   }
-  if (status.passcode_required && !localStorage.getItem("passcode")) await askPasscode();
+  if (await resumeBankSignIn()) return;
   const tab = location.hash.slice(1);
   go(tab in TITLES ? tab : "day");
 })();
