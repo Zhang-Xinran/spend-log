@@ -1,5 +1,5 @@
 // Network first, so spending is always fresh; falls back to the cached app shell offline.
-const CACHE = "spend-log-v2";
+const CACHE = "spend-log-v3";
 const SHELL = ["./", "index.html", "styles.css", "app.js", "icon.svg", "manifest.webmanifest"];
 
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))));

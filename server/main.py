@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 import auth  # noqa: E402
 import categories  # noqa: E402
+import income  # noqa: E402
 import db  # noqa: E402
 import demo  # noqa: E402
 import plaid_client  # noqa: E402
@@ -163,6 +164,75 @@ def login(body: Login, request: Request, response: Response):
 def logout(response: Response):
     response.delete_cookie(auth.COOKIE)
     return {"ok": True}
+
+
+def spending_total(conn, start: str, end: str) -> float:
+    """Spending in [start, end], with refunds offsetting only their own category."""
+    rows = conn.execute(
+        f"""SELECT SUM(t.amount) FROM transactions t
+            WHERE t.date BETWEEN ? AND ? AND {SPENDING_SQL}
+            GROUP BY COALESCE(t.user_category, t.category)""",
+        (start, end, *categories.SPENDING),
+    ).fetchall()
+    return round(sum(max(r[0], 0.0) for r in rows), 2)
+
+
+def last_months(n: int, today: date) -> list[tuple[str, str, str]]:
+    """(label YYYY-MM, first day, last day) for the last n months, oldest first."""
+    out = []
+    y, m = today.year, today.month
+    for _ in range(n):
+        first = date(y, m, 1)
+        nxt = date(y + (m == 12), m % 12 + 1, 1)
+        out.append((first.strftime("%Y-%m"), first.isoformat(), (nxt - timedelta(days=1)).isoformat()))
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    return out[::-1]
+
+
+@app.get("/api/income")
+def income_summary(start: str | None = None, end: str | None = None):
+    s, e = parse_range(start, end)
+    with db.connect() as conn:
+        rows = income.income_rows(conn, s, e)
+        other = income.other_in_rows(conn, s, e)
+        spent = spending_total(conn, s, e)
+        months = [
+            {"month": label, "income": income.income_total(conn, a, b), "spent": spending_total(conn, a, b)}
+            for label, a, b in last_months(12, date.today())
+        ]
+
+    # Group by payer; show each group under the shortest way its name was written.
+    txs = []
+    by_source: dict[str, dict] = {}
+    for r in rows:
+        tx = tx_row(r)
+        name = income.source_name(r)
+        src = by_source.setdefault(income.source_key(name), {"source": name, "total": 0.0, "count": 0})
+        if len(name) < len(src["source"]):
+            src["source"] = name
+        src["total"] += -r["amount"]
+        src["count"] += 1
+        tx["source_key"] = income.source_key(name)
+        txs.append(tx)
+    for tx in txs:
+        tx["source"] = by_source[tx.pop("source_key")]["source"]
+
+    total = round(sum(-r["amount"] for r in rows), 2)
+    return {
+        "start": s,
+        "end": e,
+        "total": total,
+        "spent": spent,
+        "left_over": round(total - spent, 2),
+        "by_source": sorted(
+            ({**v, "total": round(v["total"], 2)} for v in by_source.values()),
+            key=lambda v: -v["total"],
+        ),
+        "transactions": txs,
+        "other_in": [tx_row(r) for r in other],
+        "other_in_total": round(sum(-r["amount"] for r in other), 2),
+        "by_month": months,
+    }
 
 
 @app.get("/api/summary")
