@@ -9,7 +9,7 @@ primary_region = "sjc"
 
 [env]
   TZ = "America/Los_Angeles"
-  SYNC_HOUR = "6"
+  SYNC_HOUR = "22"
 
 # SQLite lives on this disk, so data survives restarts and deploys.
 [mounts]
