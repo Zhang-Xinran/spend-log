@@ -6,13 +6,20 @@ directly rather than through the generated SDK.
 
 import json
 import os
+import ssl
 import urllib.error
 import urllib.request
+
+import certifi
 
 HOSTS = {
     "sandbox": "https://sandbox.plaid.com",
     "production": "https://production.plaid.com",
 }
+
+
+# python.org's macOS Python ships without root certificates, so use certifi's.
+_SSL = ssl.create_default_context(cafile=certifi.where())
 
 
 class PlaidError(Exception):
@@ -45,7 +52,7 @@ def _post(path: str, body: dict) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=30, context=_SSL) as resp:
             return json.load(resp)
     except urllib.error.HTTPError as e:
         try:
