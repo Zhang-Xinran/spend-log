@@ -1,10 +1,13 @@
 """SQLite storage for connected banks, accounts and transactions."""
 
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "spend-log.db"
+# DATA_DIR is set on the cloud server to its persistent disk.
+DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).resolve().parent.parent / "data")
+DB_PATH = DATA_DIR / "spend-log.db"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS items (

@@ -1,7 +1,6 @@
 """Spend Log server: syncs bank transactions daily and serves the phone app."""
 
 import asyncio
-import hmac
 import logging
 import os
 import threading
@@ -15,11 +14,12 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
-from fastapi import FastAPI, HTTPException, Request  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request, Response  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
+import auth  # noqa: E402
 import categories  # noqa: E402
 import db  # noqa: E402
 import demo  # noqa: E402
@@ -30,7 +30,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s
 log = logging.getLogger("spend-log")
 
 SYNC_HOUR = int(os.getenv("SYNC_HOUR", "6"))  # local hour for the daily sync
-PASSCODE = os.getenv("APP_PASSCODE", "")
 
 
 async def daily_sync_loop():
@@ -46,6 +45,8 @@ async def daily_sync_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if os.getenv("FLY_APP_NAME") and not auth.enabled():
+        raise RuntimeError("APP_PASSWORD must be set on a public server: fly secrets set APP_PASSWORD=...")
     db.init()
     if plaid_client.configured():
         log.info("Plaid %s mode", plaid_client.env())
@@ -58,16 +59,33 @@ async def lifespan(app: FastAPI):
     task.cancel()
 
 
-app = FastAPI(title="Spend Log", lifespan=lifespan)
+# No interactive API docs: on a public server they would only help an attacker.
+app = FastAPI(title="Spend Log", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+OPEN_PATHS = {"/api/status", "/api/login", "/api/logout"}
+
+
+def client_ip(request: Request) -> str:
+    # Fly's proxy sets Fly-Client-IP to the real client address.
+    return request.headers.get("fly-client-ip") or (request.client.host if request.client else "?")
 
 
 @app.middleware("http")
-async def require_passcode(request: Request, call_next):
-    if PASSCODE and request.url.path.startswith("/api/") and request.url.path != "/api/status":
-        given = request.headers.get("x-passcode", "")
-        if not hmac.compare_digest(given.encode(), PASSCODE.encode()):
-            return JSONResponse({"detail": "Passcode required"}, status_code=401)
-    return await call_next(request)
+async def require_login(request: Request, call_next):
+    path = request.url.path
+    if (auth.enabled() and path.startswith("/api/") and path not in OPEN_PATHS
+            and not auth.valid_session(request.cookies.get(auth.COOKIE))):
+        return JSONResponse({"detail": "Please sign in"}, status_code=401)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 # ---------- helpers ----------
@@ -113,10 +131,38 @@ def status():
     return {
         "mode": plaid_client.env() if plaid_client.configured() else "demo",
         "last_synced": last,
-        "passcode_required": bool(PASSCODE),
+        "login_required": auth.enabled(),
         "categories": categories.SPENDING,
         "all_categories": categories.ALL,
     }
+
+
+class Login(BaseModel):
+    password: str = Field(max_length=200)
+
+
+@app.post("/api/login")
+def login(body: Login, request: Request, response: Response):
+    if not auth.enabled():
+        return {"ok": True}
+    client = client_ip(request)
+    wait = auth.retry_after(client)
+    if wait:
+        raise HTTPException(429, f"Too many wrong passwords. Try again in {(wait + 59) // 60} min.",
+                            headers={"Retry-After": str(wait)})
+    if not auth.check_password(client, body.password):
+        log.warning("Wrong password from %s", client)
+        raise HTTPException(401, "Wrong password")
+    value, max_age = auth.new_session()
+    response.set_cookie(auth.COOKIE, value, max_age=max_age, httponly=True, samesite="strict",
+                        secure=request.url.scheme == "https")
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie(auth.COOKIE)
+    return {"ok": True}
 
 
 @app.get("/api/summary")
