@@ -10,6 +10,8 @@ primary_region = "sjc"
 [env]
   TZ = "America/Los_Angeles"
   SYNC_HOUR = "22"
+  # Plaid calls this when a bank has new transactions.
+  PLAID_WEBHOOK_URL = "https://spend-log-f0cd59.fly.dev/api/plaid/webhook"
 
 # SQLite lives on this disk, so data survives restarts and deploys.
 [mounts]

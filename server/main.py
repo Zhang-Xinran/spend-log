@@ -1,6 +1,7 @@
 """Spend Log server: syncs bank transactions daily and serves the phone app."""
 
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -26,6 +27,7 @@ import db  # noqa: E402
 import demo  # noqa: E402
 import plaid_client  # noqa: E402
 import sync  # noqa: E402
+import webhook  # noqa: E402
 import wishlist  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
@@ -52,6 +54,7 @@ async def lifespan(app: FastAPI):
     db.init()
     if plaid_client.configured():
         log.info("Plaid %s mode", plaid_client.env())
+        await asyncio.to_thread(sync.register_webhooks)
         await asyncio.to_thread(sync.sync_all)
     else:
         log.info("No Plaid keys in .env: running in demo mode with sample data")
@@ -65,7 +68,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Spend Log", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
-OPEN_PATHS = {"/api/status", "/api/login", "/api/logout"}
+# The Plaid webhook checks Plaid's own signature instead of a sign-in.
+OPEN_PATHS = {"/api/status", "/api/login", "/api/logout", "/api/plaid/webhook"}
 
 
 def client_ip(request: Request) -> str:
@@ -493,8 +497,8 @@ def link_exchange(body: LinkSuccess):
         raise HTTPException(502, str(e))
     with db.connect() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO items (id, access_token, institution) VALUES (?, ?, ?)",
-            (item_id, access_token, body.institution or "Bank"),
+            "INSERT OR REPLACE INTO items (id, access_token, institution, webhook) VALUES (?, ?, ?, ?)",
+            (item_id, access_token, body.institution or "Bank", webhook.url()),
         )
         sync.save_accounts(conn, item_id, accounts)
     demo.clear()  # real data replaces the sample data
@@ -503,6 +507,30 @@ def link_exchange(body: LinkSuccess):
     for delay in (60, 300):
         threading.Timer(delay, sync.sync_all).start()
     return sync.sync_all()
+
+
+@app.post("/api/plaid/webhook")
+async def plaid_webhook(request: Request):
+    if int(request.headers.get("content-length") or 0) > 65536:
+        raise HTTPException(413, "Too large")
+    body = await request.body()
+    ok = await asyncio.to_thread(webhook.verify, request.headers.get("plaid-verification"), body)
+    if not ok:
+        log.warning("Ignored a webhook that wasn't signed by Plaid")
+        raise HTTPException(401, "Not verified")
+    try:
+        msg = json.loads(body)
+    except ValueError:
+        raise HTTPException(400, "Bad JSON")
+    kind, code, item_id = msg.get("webhook_type"), msg.get("webhook_code"), msg.get("item_id")
+    log.info("Plaid webhook %s %s", kind, code)
+    if kind == "TRANSACTIONS" and code in ("SYNC_UPDATES_AVAILABLE", "DEFAULT_UPDATE", "INITIAL_UPDATE",
+                                           "HISTORICAL_UPDATE", "TRANSACTIONS_REMOVED"):
+        # Answer Plaid right away; sync in the background.
+        threading.Thread(target=lambda: log.info("Webhook sync: %s", sync.sync_all(item_id)), daemon=True).start()
+    elif kind == "ITEM" and msg.get("error"):
+        log.warning("Plaid says a bank needs attention: %s", msg["error"].get("error_code"))
+    return {"ok": True}
 
 
 @app.post("/api/sync")

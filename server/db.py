@@ -15,7 +15,8 @@ CREATE TABLE IF NOT EXISTS items (
     access_token TEXT NOT NULL,
     institution  TEXT,
     cursor       TEXT,                      -- /transactions/sync cursor
-    last_synced  TEXT
+    last_synced  TEXT,
+    webhook      TEXT                       -- webhook address Plaid has for this item
 );
 
 CREATE TABLE IF NOT EXISTS accounts (
@@ -62,6 +63,10 @@ def init():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect() as conn:
         conn.executescript(SCHEMA)
+        # Columns added after the first release.
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
+        if "webhook" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN webhook TEXT")
 
 
 @contextmanager
